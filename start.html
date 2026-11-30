@@ -13,7 +13,7 @@
     }
     .wrap { width: min(640px, 88vw); text-align: center; }
     h1 { font-size: 22px; font-weight: 600; margin: 0 0 6px; }
-    .sub { font-size: 13px; color: #86909C; margin: 0 0 22px; line-height: 1.7; }
+    .sub { font-size: 14px; color: #5F6B80; margin: 0 0 22px; line-height: 1.7; }
     form { display: flex; gap: 8px; margin-bottom: 26px; }
     input {
       flex: 1; height: 42px; padding: 0 14px; font-size: 14px;
@@ -38,9 +38,9 @@
     .site.dragging { opacity: .4; }
     .site.drop-before { outline: 2px solid #0052D9; }
     .site .x {
-      position: absolute; top: 4px; right: 4px; width: 18px; height: 18px;
+      position: absolute; top: 3px; right: 3px; width: 26px; height: 26px;
       border: 0; border-radius: 50%; background: #F2F3F5; color: #4E5969;
-      cursor: pointer; font-size: 12px; line-height: 18px; padding: 0;
+      cursor: pointer; font-size: 15px; line-height: 26px; padding: 0;
     }
     .site .x:hover { background: #FDECEC; color: #E54545; }
     .editbar { display: none; gap: 8px; margin-top: 14px; }
@@ -60,18 +60,20 @@
     }
     .edit-toggle { margin-top: 8px; }
     .editbar button:hover, .reset:hover { border-color: #0052D9; color: #0052D9; }
-    .edit-hint { margin-top: 8px; font-size: 12px; color: #A9AEB8; }
+    .edit-hint { margin-top: 8px; font-size: 13px; color: #5F6B80; }
+    .edit-hint button { border: 0; background: transparent; color: #0052D9; font-size: 13px; cursor: pointer; padding: 0 4px; }
+    .reset.armed { border-color: #E54545; color: #E54545; background: #FDECEC; white-space: nowrap; }
     .ico {
       width: 36px; height: 36px; border-radius: 9px; color: #fff;
       display: flex; align-items: center; justify-content: center; font-weight: 600; font-size: 16px;
     }
-    .tip { margin-top: 22px; font-size: 12px; color: #A9AEB8; line-height: 1.8; }
+    .tip { margin-top: 22px; font-size: 13px; color: #667085; line-height: 1.8; }
   </style>
 </head>
 <body>
   <div class="wrap">
     <h1>想登录哪个网站？</h1>
-    <p class="sub">这个标签页属于独立的账号会话：在这里登录的网站，<br>不会影响侧边栏里其它账号。</p>
+    <p class="sub">这个账号是一个独立的空间：在这里登录的网站，<br>不会影响左边的其它账号。</p>
     <form id="f">
       <input id="q" placeholder="输入网址或搜索内容，回车打开" autofocus spellcheck="false" autocomplete="off">
       <button class="go" type="submit">打开</button>
@@ -81,11 +83,11 @@
       <input id="addName" placeholder="名称" maxlength="16" spellcheck="false">
       <input id="addUrl" placeholder="网址，如 github.com" maxlength="500" spellcheck="false">
       <button type="button" id="addSite" class="primary">添加</button>
-      <button type="button" id="resetSites" class="reset">恢复默认</button>
+      <button type="button" id="resetSites" class="reset" title="恢复成最初的那一组网站">恢复默认</button>
     </div>
-    <div class="edit-hint" id="editHint" hidden>拖动卡片调整顺序，点 × 移除。改动会记住。</div>
-    <button type="button" id="editBtn" class="edit-toggle">自定义</button>
-    <div class="tip">登录成功后，账号会自动按用户名 / 站点命名；<br>同一个网站可以在不同账号里分别登录不同的用户。</div>
+    <div class="edit-hint" id="editHint" hidden></div>
+    <button type="button" id="editBtn" class="edit-toggle">编辑常用网站</button>
+    <div class="tip">登录成功后，账号会自动用你的用户名命名（之后可以改名）。<br>同一个网站，可以在不同账号里登录不同的人。</div>
   </div>
   <script>
     'use strict';
@@ -108,11 +110,48 @@
       grid.querySelectorAll('.drop-before').forEach(function (el) { el.classList.remove('drop-before'); });
     }
 
+    var lastRemoved = null;   // { site, index }：刚移除的网站，允许撤销
+    var resetArmed = false;
+    var resetTimer = null;
+
+    function disarmReset() {
+      resetArmed = false;
+      clearTimeout(resetTimer);
+      var b = document.getElementById('resetSites');
+      b.classList.remove('armed');
+      b.textContent = '恢复默认';
+    }
+
+    /** 编辑提示条：默认说明 / 刚移除时给「撤销」/ 恢复默认待确认时说清后果 */
+    function renderHint() {
+      editHint.innerHTML = '';
+      if (resetArmed) {
+        editHint.textContent = '恢复默认会清掉你自己加的网站。再点一次红色按钮才会执行。';
+        return;
+      }
+      if (lastRemoved) {
+        editHint.appendChild(document.createTextNode('已移除「' + lastRemoved.site.name + '」'));
+        var undo = document.createElement('button');
+        undo.type = 'button';
+        undo.textContent = '撤销';
+        undo.addEventListener('click', function () {
+          var r = lastRemoved;
+          lastRemoved = null;
+          sites.splice(Math.min(r.index, sites.length), 0, r.site);
+          persist();
+        });
+        editHint.appendChild(undo);
+        return;
+      }
+      editHint.textContent = '拖动卡片可以调整顺序，点右上角的 × 可以移除。改动会自动记住。';
+    }
+
     function render() {
       grid.innerHTML = '';
       editbar.hidden = !editing;
       editHint.hidden = !editing;
-      editBtn.textContent = editing ? '完成' : '自定义';
+      editBtn.textContent = editing ? '完成' : '编辑常用网站';
+      renderHint();
       sites.forEach(function (s) {
         var el = document.createElement(editing ? 'div' : 'a');
         el.className = 'site' + (editing ? ' editing' : '');
@@ -135,6 +174,7 @@
           x.addEventListener('click', function (e) {
             e.preventDefault();
             e.stopPropagation();
+            lastRemoved = { site: s, index: sites.findIndex(function (it) { return it.id === s.id; }) };
             sites = sites.filter(function (it) { return it.id !== s.id; });
             persist();
           });
@@ -211,6 +251,8 @@
 
     editBtn.addEventListener('click', function () {
       editing = !editing;
+      lastRemoved = null;
+      disarmReset();
       render();
     });
 
@@ -229,9 +271,21 @@
       persist();
     });
 
+    // 恢复默认会清掉用户自己加的网站：第一下只「上膛」，4 秒内再点一次才执行
     document.getElementById('resetSites').addEventListener('click', async function () {
       var api = window.workpierStart;
       if (!api) return;
+      var b = document.getElementById('resetSites');
+      if (!resetArmed) {
+        resetArmed = true;
+        b.classList.add('armed');
+        b.textContent = '确认恢复默认？';
+        resetTimer = setTimeout(function () { disarmReset(); renderHint(); }, 4000);
+        renderHint();
+        return;
+      }
+      disarmReset();
+      lastRemoved = null;
       var saved = await api.resetQuickSites();
       if (saved) sites = copySites(saved);
       render();

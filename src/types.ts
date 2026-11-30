@@ -84,6 +84,8 @@ export interface AppState {
   bookmarks: Bookmark[];
   /** 当前地址已在收藏夹里（起始页 / 非 http 地址为 false） */
   bookmarked: boolean;
+  /** 每个工作区里的账号数（切换器显示数量；空工作区给出「别的区有账号」的提示） */
+  berthCounts: Record<string, number>;
 }
 
 /** 密码条目元数据（不含密文/明文；镜像到主进程供菜单展示） */

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest';
+import type { Account } from '../src/types';
 import {
   DEFAULT_BERTH_ID,
   PALETTE,
@@ -20,6 +21,14 @@ import {
   isPasteShortcut,
   permissionCheckGranted,
   sessionPermissionAllowed,
+  heavyPageBudget,
+  pagesToHibernate,
+  removeAccountDetail,
+  countOpenPages,
+  tencentAccountLabel,
+  countByBerth,
+  clearedToast,
+  type PageSlot,
   LEGACY_SESSION_COOKIE_MAX_REMAIN_SEC,
   loginCookieKey,
   loginCookieNeedsRewrite,
@@ -579,5 +588,124 @@ describe('粘贴', () => {
     expect(permissionCheckGranted('geolocation', false)).toBe(false);
     expect(sessionPermissionAllowed('clipboard-read')).toBe(false);
     expect(sessionPermissionAllowed('notifications')).toBe(true);
+  });
+});
+
+describe('页面卸进程', () => {
+  const slot = (over: Partial<PageSlot> & Pick<PageSlot, 'key'>): PageSlot => ({
+    visible: false,
+    parked: false,
+    prewarm: false,
+    sameAccount: false,
+    lastShownAt: 1_000,
+    ...over,
+  });
+
+  it('每个开着的窗口只留一页', () => {
+    expect(heavyPageBudget(1)).toBe(1);
+    expect(heavyPageBudget(4)).toBe(4);
+    expect(heavyPageBudget(0)).toBe(0);
+  });
+
+  it('正在看的页面不卸', () => {
+    const pages = [slot({ key: 'a', visible: true, sameAccount: true })];
+    expect(pagesToHibernate(pages)).toEqual([]);
+  });
+
+  it('刚离开的账号、同账号的其他标签、预热页都立刻卸', () => {
+    const pages = [
+      slot({ key: 'seeing', visible: true, sameAccount: true }),
+      slot({ key: 'left-just-now', lastShownAt: 9_000 }),
+      slot({ key: 'same-tab', sameAccount: true, lastShownAt: 2_000 }),
+      slot({ key: 'spare', prewarm: true, sameAccount: true }),
+    ];
+    expect(pagesToHibernate(pages).sort()).toEqual(['left-just-now', 'same-tab', 'spare']);
+  });
+
+  it('最小化的窗口里，页面全部卸掉', () => {
+    const pages = [slot({ key: 'minimized', parked: true, sameAccount: true, visible: false })];
+    expect(pagesToHibernate(pages)).toEqual(['minimized']);
+  });
+});
+
+describe('removeAccountDetail（删除账号确认框说明）', () => {
+  it('有已存密码时必须点名数量', () => {
+    const s = removeAccountDetail(3);
+    expect(s).toContain('删除它保存的 3 个密码');
+    expect(s).toContain('无法恢复');
+  });
+
+  it('没有密码时不提密码，也不出现专业术语', () => {
+    const s = removeAccountDetail(0);
+    expect(s).not.toContain('密码');
+    expect(s).not.toMatch(/Cookie|缓存/);
+  });
+
+  it('异常入参按 0 处理，不输出 NaN / 负数', () => {
+    expect(removeAccountDetail(-2)).not.toContain('密码');
+    expect(removeAccountDetail(Number.NaN)).not.toContain('NaN');
+  });
+});
+
+describe('countOpenPages（崩溃横幅「不恢复」前统计要关的网页）', () => {
+  it('只数有网址的标签，空白起始页不算', () => {
+    const accs = [
+      { tabs: [{ url: 'https://a.com' }, { url: '' }] },
+      { tabs: [{ url: 'https://b.com' }, { url: 'https://c.com' }] },
+    ];
+    expect(countOpenPages(accs)).toBe(3);
+  });
+
+  it('没有账号 / 全是空白页 = 0（此时无需弹确认）', () => {
+    expect(countOpenPages([])).toBe(0);
+    expect(countOpenPages([{ tabs: [{ url: '' }] }])).toBe(0);
+  });
+});
+
+describe('tencentAccountLabel（腾讯云账号自动名称）', () => {
+  it('主账号：名称带末四位，完整数字放备注', () => {
+    expect(tencentAccountLabel('100012345678', '100012345678')).toEqual({
+      name: '腾讯云 · …5678',
+      note: '主账号 ID 100012345678',
+    });
+  });
+
+  it('子用户：备注写清属于哪个主账号', () => {
+    const r = tencentAccountLabel('200099990001', '100012345678');
+    expect(r.name).toBe('腾讯云 · …0001');
+    expect(r.note).toBe('子用户 200099990001 · 属于主账号 100012345678');
+  });
+
+  it('名称不再是一长串纯数字', () => {
+    expect(tencentAccountLabel('100012345678', '100012345678').name).not.toMatch(/^\d+$/);
+  });
+});
+
+describe('countByBerth（每个分组里的账号数）', () => {
+  const acc = (id: string, berthId?: string) => ({ id, name: id, note: '', color: '#000', createdAt: 0, berthId, tabs: [], activeTabId: null }) as Account;
+
+  it('按分组统计，空分组为 0', () => {
+    const r = countByBerth([acc('a', 'cloud'), acc('b', 'wiki'), acc('c', 'wiki')], ['cloud', 'wiki', 'docs']);
+    expect(r).toEqual({ cloud: 1, wiki: 2, docs: 0 });
+  });
+
+  it('没有 berthId 或所在分组已被删除的账号，归默认分组', () => {
+    const r = countByBerth([acc('a'), acc('b', 'gone')], ['cloud', 'wiki']);
+    expect(r).toEqual({ cloud: 2, wiki: 0 });
+  });
+});
+
+describe('clearedToast（退出登录后的一句话反馈）', () => {
+  it('分别说清退出了什么', () => {
+    expect(clearedToast('site', 3)).toBe('已退出当前网站');
+    expect(clearedToast('cookies', 12)).toContain('12 项登录信息');
+    expect(clearedToast('cookies', 0)).toContain('本来就没有登录');
+    expect(clearedToast('all', 5)).toContain('彻底清空');
+  });
+
+  it('每一条都够短，标签栏一行放得下', () => {
+    for (const t of [clearedToast('site', 1), clearedToast('cookies', 99), clearedToast('all', 1)]) {
+      expect(t.length).toBeLessThanOrEqual(26);
+    }
   });
 });

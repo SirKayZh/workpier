@@ -42,6 +42,13 @@ import {
   isPasteShortcut,
   permissionCheckGranted,
   sessionPermissionAllowed,
+  pagesToHibernate,
+  removeAccountDetail,
+  countOpenPages,
+  tencentAccountLabel,
+  countByBerth,
+  clearedToast,
+  type PageSlot,
   type ChromeHotkey,
   SESSION_COOKIE_TTL_SEC,
   loginCookieKey,
@@ -94,6 +101,8 @@ interface TabBag {
  * 账号、Cookie、密码库仍然全局共用（同一账号在两个窗口里都是登录态）。
  */
 interface Shell {
+  /** 窗口编号，用来给页面槽位起名。关掉之后 BrowserWindow 可能已经拆掉。 */
+  key: number;
   win: BrowserWindow;
   /** 第一个窗口。它的标签写在账号上，退出后还能恢复。后开的窗口各自记一份。 */
   primary: boolean;
@@ -118,6 +127,7 @@ interface Shell {
 }
 
 const shells: Shell[] = [];
+let shellSerial = 1;
 
 /** 窗口创建前从 ui.json 读入的记忆。主窗口起来之后以窗口上的值为准。 */
 let bootSidebarCollapsed = false;
@@ -188,7 +198,7 @@ function loadBerths(): void {
   // 默认区永远在列（老账号的归宿）；磁盘数据缺失/损坏时重建
   const fresh = !loaded.some((b) => b.id === DEFAULT_BERTH_ID);
   if (fresh) {
-    loaded.unshift({ id: DEFAULT_BERTH_ID, name: '云账号', icon: '☁️', createdAt: 0 });
+    loaded.unshift({ id: DEFAULT_BERTH_ID, name: '默认分组', icon: '☁️', createdAt: 0 });
   }
   berths = loaded;
   const ids = berthIds();
@@ -254,6 +264,12 @@ if (!process.env.WORKPIER_DATA_DIR) {
 // 凭据加密不再使用 Chromium 的钥匙串条目（"CloudDock Safe Storage"，授权绑定 ad-hoc 签名，每次更新都会重新弹框），
 // 声明 mock 钥匙串，确保 Chromium 任何内部路径都不会触发钥匙串授权弹窗。
 app.commandLine.appendSwitch('use-mock-keychain');
+// 少养 Chromium 自己的空闲渲染进程，后退也不把整页留在内存里。
+// 账号一多，这两处是「开几个窗口电脑就卡」的固定开销。
+app.commandLine.appendSwitch('disable-features', 'SpareRendererForSitePerProcess,BackForwardCache');
+// 腾讯云控制台会按 iframe 拆出十几个渲染进程，一打开整机就顿。
+// 把进程数压住，同一账号里的 iframe 会挤在较少的进程里。账号之间仍是不同会话。
+app.commandLine.appendSwitch('renderer-process-limit', '8');
 
 /* ---------- 崩溃收集（crashpad）与异常退出检测 ---------- */
 /*
@@ -836,6 +852,12 @@ function findTab(shell: Shell, tabId: string): { acc: Account; tab: Tab } | null
 
 const NAME_RANK = { host: 1, login: 2, uin: 3 } as const;
 
+/** 在主窗口工具栏右侧显示一句短提示（几秒后自动消失）。字要短，一行放得下。 */
+function toast(shell: Shell | null, text: string): void {
+  if (!shell || shell.win.isDestroyed()) return;
+  shell.win.webContents.send('ui:toast', text);
+}
+
 function applyAutoName(acc: Account, source: keyof typeof NAME_RANK, name: string, note: string): void {
   if (!acc.autoName || !accounts.includes(acc)) return;
   const cur = acc.nameSource ? NAME_RANK[acc.nameSource] : 0;
@@ -854,11 +876,14 @@ function applyAutoName(acc: Account, source: keyof typeof NAME_RANK, name: strin
   }
   const finalNote = note.slice(0, 60);
   if (acc.nameSource === source && acc.name === finalName && acc.note === finalNote) return;
+  const firstRecognized = source !== 'host' && acc.nameSource !== source;
   acc.name = finalName;
   acc.note = finalNote;
   acc.nameSource = source;
   scheduleSave();
   sendStateAll();
+  // 名字是程序猜的：第一次识别出来时告诉用户可以改成自己认得的名字
+  if (firstRecognized) toast(focusedShell(), `已命名为「${finalName}」，点 ••• 可改名`);
 }
 
 /** 主窗口首次导航到真实网站：记录账号首页，并用站点名兜底命名 */
@@ -912,7 +937,8 @@ async function detectAccountIdentity(accountId: string): Promise<void> {
       acc.ownerUin = owner;
       scheduleSave();
     }
-    applyAutoName(acc, 'uin', uin, uin === owner ? '腾讯云' : `腾讯云子账号 · 主账号 ${owner}`);
+    const label = tencentAccountLabel(uin, owner);
+    applyAutoName(acc, 'uin', label.name, label.note);
   } catch (err) {
     console.error('[workpier] detect identity failed:', err);
   }
@@ -1170,8 +1196,8 @@ function applyPermissionPolicy(ses: Session): void {
           buttons: ['允许', '拒绝'],
           defaultId: 1,
           cancelId: 1,
-          message: '该网站想要使用摄像头 / 麦克风',
-          detail: `${host || '未知来源'} 请求使用摄像头或麦克风，允许后即可开始音视频通话或录制。`,
+          message: '这个网站想使用你的摄像头或麦克风',
+          detail: `${host || '未知网站'} 想用摄像头或麦克风（比如视频通话、录音）。只有你认识这个网站时才选「允许」。`,
         })
         .then((c) => callback(c.response === 0));
       return;
@@ -1206,7 +1232,13 @@ function viewBounds(shell: Shell): Rectangle {
 function layoutViews(shell: Shell): void {
   if (shell.win.isDestroyed()) return;
   const b = viewBounds(shell);
-  for (const view of shell.views.values()) view.setBounds(b);
+  // 藏起来的页面不要占满窗口那么大一块合成层，否则开几个账号显卡内存会一起涨。
+  const activeId = activeTab(shell)?.id ?? null;
+  const open = !shell.win.isMinimized() && shell.win.isVisible();
+  for (const [id, view] of shell.views) {
+    if (open && id === activeId) view.setBounds(b);
+    else view.setBounds(ZERO_BOUNDS);
+  }
   if (shell.berthOverlayOpen && shell.berthOverlay) shell.berthOverlay.setBounds(overlayBounds(shell));
   if (shell.findbarOpen && shell.findbar) {
     shell.findbar.setBounds(findbarAnchor(b, FINDBAR_W, FINDBAR_H, FINDBAR_MARGIN));
@@ -1256,6 +1288,7 @@ function sendState(shell: Shell): void {
     crashRecovery: shell.primary && crashRecoveryPending,
     bookmarks,
     bookmarked: pageKey !== '' && bookmarks.some((b) => bookmarkKey(b.url) === pageKey),
+    berthCounts: countByBerth(accounts, berths.map((b) => b.id)),
   };
   refreshMenuIfNeeded();
   shell.win.webContents.send('state:update', state);
@@ -1269,10 +1302,6 @@ function sendStateAll(): void {
 
 /** 已预热（隐藏、仅 about:blank）尚未真正导航的 tab：首次切换时补加载目标地址 */
 const prewarmedTabs = new Set<string>();
-/** 预热上限：额外常驻渲染进程的内存代价（Chrome Aperitif 同样的取舍） */
-const PREWARM_MAX = 4;
-/** 跨区预热上限：其他工作区「上次活跃账号」各预热 1 个视图（切区零冷启动） */
-const PREWARM_BERTHS_MAX = 6;
 
 function createTabView(shell: Shell, acc: Account, tab: Tab, prewarm = false): WebContentsView {
   const ses = session.fromPartition(`persist:clouddock-${acc.id}`);
@@ -1289,6 +1318,8 @@ function createTabView(shell: Shell, acc: Account, tab: Tab, prewarm = false): W
       contextIsolation: true,
       nodeIntegration: false,
       sandbox: true,
+      // 窗口被挡住、页面藏起来时，定时器和动画降到几乎不动
+      backgroundThrottling: true,
       // 登录框常在跨域 iframe 内（如腾讯云登录页），预加载脚本需覆盖子 frame
       nodeIntegrationInSubFrames: true,
       preload: path.join(__dirname, 'pagePreload.js'),
@@ -1375,7 +1406,7 @@ function createTabView(shell: Shell, acc: Account, tab: Tab, prewarm = false): W
     items.push(
       { label: '后退', enabled: wc.canGoBack(), click: () => !wc.isDestroyed() && wc.goBack() },
       { label: '前进', enabled: wc.canGoForward(), click: () => !wc.isDestroyed() && wc.goForward() },
-      { label: '重新加载', click: () => !wc.isDestroyed() && wc.reload() },
+      { label: '刷新', click: () => !wc.isDestroyed() && wc.reload() },
     );
 
     const pageUrl = wc.getURL();
@@ -1385,9 +1416,13 @@ function createTabView(shell: Shell, acc: Account, tab: Tab, prewarm = false): W
         { label: '在系统浏览器中打开当前页', click: () => void systemShell.openExternal(pageUrl) },
       );
     }
+    // 开发者工具是给程序员用的，收进「高级」，普通用户右键时不会被它吸引注意力
     items.push(
       { type: 'separator' },
-      { label: '检查元素', click: () => !wc.isDestroyed() && wc.openDevTools({ mode: 'detach' }) },
+      {
+        label: '高级',
+        submenu: [{ label: '检查元素（开发者工具）', click: () => !wc.isDestroyed() && wc.openDevTools({ mode: 'detach' }) }],
+      },
     );
 
     const b = view.getBounds();
@@ -1474,12 +1509,14 @@ function createTabView(shell: Shell, acc: Account, tab: Tab, prewarm = false): W
   });
 
   shell.views.set(tab.id, view);
+  shownAt.set(slotKey(shell, tab.id), Date.now());
+  // 先零尺寸挂上，等 showOnly 再放到网页区。一创建就铺满窗口，藏着的页面也会占合成层。
+  view.setVisible(false);
+  view.setBounds(ZERO_BOUNDS);
+  view.webContents.setBackgroundThrottling(true);
   if (!shell.win.isDestroyed()) {
     shell.win.contentView.addChildView(view);
-    if (shell.findbarOpen && shell.findbar) shell.win.contentView.addChildView(shell.findbar); // 搜索栏保持在网页之上
-    if (shell.berthOverlayOpen && shell.berthOverlay) shell.win.contentView.addChildView(shell.berthOverlay); // 浮层始终最顶
-    view.setBounds(viewBounds(shell));
-    view.setVisible(false);
+    raiseChrome(shell);
   }
   if (prewarm) {
     // 预热：只拉起渲染进程 + about:blank（渲染进程初始化是最贵的冷启动部分），目标地址等真正切换时再载
@@ -1514,6 +1551,7 @@ function destroyTabView(shell: Shell, tabId: string): void {
   }
   shell.views.delete(tabId);
   prewarmedTabs.delete(tabId);
+  shownAt.delete(slotKey(shell, tabId));
   wcMap.delete(view.webContents.id);
   const p = findUnarmedByTab(tabId);
   if (p) pendings.delete(p.accountId);
@@ -1530,9 +1568,142 @@ function destroyAccountViews(acc: Account): void {
   }
 }
 
-/** 只显示本窗口里指定 tab 的视图，其余隐藏。别的窗口不动。 */
+const ZERO_BOUNDS: Rectangle = { x: 0, y: 0, width: 0, height: 0 };
+/** 页面上次被显示的时间。卸页面时按这个判断谁最久没看。 */
+const shownAt = new Map<string, number>();
+
+function slotKey(shell: Shell, tabId: string): string {
+  return `${shell.key}:${tabId}`;
+}
+
+/** 搜索栏和浮层要盖在网页上面。摘掉/挂上网页之后再提一层。 */
+function raiseChrome(shell: Shell): void {
+  if (shell.win.isDestroyed()) return;
+  if (shell.findbarOpen && shell.findbar) shell.win.contentView.addChildView(shell.findbar);
+  if (shell.berthOverlayOpen && shell.berthOverlay) shell.win.contentView.addChildView(shell.berthOverlay);
+}
+
+function windowIsOpen(shell: Shell): boolean {
+  return !shell.win.isDestroyed() && shell.win.isVisible() && !shell.win.isMinimized();
+}
+
+function collectPageSlots(now: number): PageSlot[] {
+  const slots: PageSlot[] = [];
+  for (const shell of aliveShells()) {
+    const parked = !windowIsOpen(shell);
+    const active = activeTab(shell);
+    for (const [tabId, view] of shell.views) {
+      const ctx = wcMap.get(view.webContents.id);
+      slots.push({
+        key: slotKey(shell, tabId),
+        visible: !parked && active?.id === tabId,
+        parked,
+        prewarm: prewarmedTabs.has(tabId),
+        sameAccount: !!shell.activeId && ctx?.acc.id === shell.activeId,
+        lastShownAt: shownAt.get(slotKey(shell, tabId)) ?? 0,
+      });
+    }
+  }
+  return slots;
+}
+
+/** 卸掉一个没在看的页面。标签和网址留着，下次切回来会按网址重新打开。 */
+function releaseHiddenView(shell: Shell, tabId: string): void {
+  const view = shell.views.get(tabId);
+  if (view && !view.webContents.isDestroyed()) {
+    const found = findTab(shell, tabId);
+    const u = view.webContents.getURL();
+    if (found && isHttpUrl(u) && found.tab.url !== u) {
+      found.tab.url = u;
+      if (shell.primary) scheduleSave();
+    }
+  }
+  for (const [accId, spare] of spareByAccount) {
+    if (spare.id === tabId) spareByAccount.delete(accId);
+  }
+  shownAt.delete(slotKey(shell, tabId));
+  destroyTabView(shell, tabId);
+}
+
+function sweepHibernatedViews(): void {
+  const kill = new Set(pagesToHibernate(collectPageSlots(Date.now())));
+  if (kill.size === 0) return;
+  for (const shell of [...shells]) {
+    if (shell.win.isDestroyed()) continue;
+    for (const tabId of [...shell.views.keys()]) {
+      if (kill.has(slotKey(shell, tabId))) releaseHiddenView(shell, tabId);
+    }
+  }
+}
+
+let hibernateTimer: ReturnType<typeof setTimeout> | null = null;
+let hibernateSoon: ReturnType<typeof setImmediate> | null = null;
+
+function anyHiddenView(): boolean {
+  for (const shell of aliveShells()) {
+    const activeId = activeTab(shell)?.id ?? null;
+    const open = windowIsOpen(shell);
+    for (const tabId of shell.views.keys()) {
+      if (!open || tabId !== activeId) return true;
+    }
+  }
+  return false;
+}
+
+/** 过一会儿再看藏起来的页面该不该卸（45 秒那一档）。 */
+function scheduleHibernateSweep(): void {
+  if (hibernateTimer || !anyHiddenView()) return;
+  hibernateTimer = setTimeout(() => {
+    hibernateTimer = null;
+    sweepHibernatedViews();
+    scheduleHibernateSweep();
+  }, 15_000);
+  hibernateTimer.unref?.();
+}
+
+/** 切账号/最小化之后马上收一波，但等这一帧先画出来，避免一切就顿一下。 */
+function requestHibernateSweep(): void {
+  if (hibernateSoon) return;
+  hibernateSoon = setImmediate(() => {
+    hibernateSoon = null;
+    sweepHibernatedViews();
+    scheduleHibernateSweep();
+  });
+}
+
+/** 窗口重新露出来：当前页如果已经被卸掉，按记下的网址再打开。 */
+function resumeShell(shell: Shell): void {
+  if (!windowIsOpen(shell)) return;
+  const tab = activeTab(shell);
+  if (!tab) return;
+  if (!shell.views.has(tab.id)) switchTab(shell, tab.id);
+  else layoutViews(shell);
+}
+
+/** 只显示本窗口里指定 tab 的视图，其余从窗口上摘下来。别的窗口不动。 */
 function showOnly(shell: Shell, tabId: string): void {
-  for (const [vid, v] of shell.views) v.setVisible(vid === tabId);
+  if (shell.win.isDestroyed()) return;
+  const b = viewBounds(shell);
+  for (const [vid, v] of shell.views) {
+    const on = vid === tabId;
+    if (!v.webContents.isDestroyed()) v.webContents.setBackgroundThrottling(true);
+    if (on) {
+      shownAt.set(slotKey(shell, vid), Date.now());
+      shell.win.contentView.addChildView(v);
+      v.setBounds(b);
+      v.setVisible(true);
+    } else {
+      v.setVisible(false);
+      v.setBounds(ZERO_BOUNDS);
+      try {
+        shell.win.contentView.removeChildView(v);
+      } catch {
+        /* 本来就没挂上 */
+      }
+    }
+  }
+  raiseChrome(shell);
+  requestHibernateSweep();
 }
 
 /* ---------- 切换 ---------- */
@@ -1544,9 +1715,9 @@ function showOnly(shell: Shell, tabId: string): void {
  * - spare 的 Tab 不进 acc.tabs：不参与标签栏与持久化，纯进程级预热；
  * - 转正 = 把 spare Tab push 进 acc.tabs，switchTab 的 prewarmedTabs 转正路径自然接管导航；
  * - 消费后延迟补位（schedulePrewarm），账号切换后为新活跃账号补建；
- * - 总上限 SPARE_MAX，防多账号场景渲染进程数膨胀。
+ * - 总上限 SPARE_MAX。多开窗口时再养几个空进程，机器会卡，所以只留 1 个。
  */
-const SPARE_MAX = 3;
+const SPARE_MAX = 1;
 /** accountId -> spare Tab（其视图挂在 views，key = tab.id） */
 const spareByAccount = new Map<string, Tab>();
 
@@ -1577,6 +1748,8 @@ function switchTab(shell: Shell, tabId: string): boolean {
   const { acc, tab } = found;
   bag(shell, acc).activeTabId = tabId;
   shell.activeId = acc.id;
+  // 先关掉没在看的控制台，再打开新的。两份一起加载时，机器会在打开的那一下顿住。
+  sweepHibernatedViews();
   const view = ensureTabView(shell, acc, tab);
   if (prewarmedTabs.delete(tab.id)) {
     // 预热视图首次转正：渲染进程已在，只需导航到目标地址（Chrome Aperitif 的切换提速收益点）
@@ -1597,8 +1770,6 @@ function switchAccount(shell: Shell, id: string): boolean {
   ensureTabs(shell, acc);
   const tabId = bag(shell, acc).activeTabId;
   if (!tabId) return false;
-  // 切换后为新活跃账号补 spare（延迟执行，不与切换导航抢资源）。后开的窗口不养 spare。
-  if (shell.primary) schedulePrewarm(5_000);
   return switchTab(shell, tabId);
 }
 
@@ -1620,10 +1791,7 @@ function switchBerth(shell: Shell, id: string): boolean {
     closeFindbar(shell);
     sendState(shell);
   }
-  if (shell.primary) {
-    scheduleUiSave();
-    schedulePrewarm(3_000);
-  }
+  if (shell.primary) scheduleUiSave();
   return true;
 }
 
@@ -1808,24 +1976,24 @@ async function clearAccountData(shell: Shell, acc: Account, scope: ClearScope): 
       type: 'info',
       buttons: ['好'],
       message: '当前标签页不是网站页面',
-      detail: '请先切到要清除 Cookie 的网站标签页，再执行此操作。',
+      detail: '请先切到要退出登录的网站标签页，再试一次。',
     });
     return false;
   }
   const count = (await cookiesFor(ses, host)).length;
   const message =
     scope === 'site'
-      ? `清除账号「${acc.name}」在 ${host} 的 Cookie？`
+      ? `让账号「${acc.name}」退出 ${host} 的登录？`
       : scope === 'cookies'
-        ? `清除账号「${acc.name}」的全部 Cookie？`
-        : `清除账号「${acc.name}」的全部站点数据？`;
+        ? `让账号「${acc.name}」退出所有网站的登录？`
+        : `彻底清空账号「${acc.name}」的网站数据？`;
   const detail =
     scope === 'all'
-      ? `将清除该账号所有网站的 Cookie（共 ${count} 条）、缓存、本地存储，所有网站需重新登录。账号本身和已保存的密码保留。`
-      : `共 ${count} 条 Cookie。清除后${scope === 'site' ? '该网站' : '所有网站'}会退出登录，需重新登录。账号本身和已保存的密码保留。`;
+      ? `所有网站都会退出登录，网站留在本机的临时文件和设置也会清掉，网页第一次打开会慢一点。账号本身和已保存的密码保留。`
+      : `${scope === 'site' ? '这个网站' : '所有网站'}会退出登录，下次要重新登录。账号本身和已保存的密码保留。`;
   const choice = await dialog.showMessageBox(shell.win, {
     type: 'warning',
-    buttons: ['清除', '取消'],
+    buttons: [scope === 'all' ? '彻底清空' : '退出登录', '取消'],
     defaultId: 1,
     cancelId: 1,
     message,
@@ -1858,10 +2026,11 @@ async function clearAccountData(shell: Shell, acc: Account, scope: ClearScope): 
   reloadAccountPages(acc);
   scheduleSave();
   sendStateAll();
+  toast(shell, clearedToast(scope, count));
   return true;
 }
 
-/** 这个账号在各个窗口里已经打开的页面都刷新（清 Cookie 之后） */
+/** 这个账号在各个窗口里已经打开的页面都刷新（退出登录之后） */
 function reloadAccountPages(acc: Account): void {
   for (const s of aliveShells()) {
     const tabs = s.primary ? acc.tabs : (s.localTabs.get(acc.id)?.tabs ?? []);
@@ -1881,11 +2050,11 @@ async function clearAllAccountsCookies(): Promise<boolean> {
   for (const a of accounts) total += (await cookiesFor(accountSession(a), null)).length;
   const choice = await dialog.showMessageBox(shell.win, {
     type: 'warning',
-    buttons: ['清除', '取消'],
+    buttons: ['全部退出登录', '取消'],
     defaultId: 1,
     cancelId: 1,
-    message: `清除全部 ${accounts.length} 个账号的 Cookie？`,
-    detail: `共 ${total} 条 Cookie。所有账号的所有网站都会退出登录。账号本身和已保存的密码保留。`,
+    message: `让全部 ${accounts.length} 个账号退出登录？`,
+    detail: `共 ${total} 项登录信息会被清掉：所有账号在所有网站上都要重新登录。账号本身和已保存的密码保留。`,
   });
   if (choice.response !== 0) return false;
   for (const a of [...accounts]) {
@@ -1903,15 +2072,16 @@ async function clearAllAccountsCookies(): Promise<boolean> {
   }
   scheduleSave();
   sendStateAll();
+  toast(shell, `已让 ${accounts.length} 个账号退出登录`);
   return true;
 }
 
-/** 清除 Cookie 的三个菜单项（右键菜单与「账号」菜单共用） */
+/** 退出登录的三个菜单项（右键菜单与「账号」菜单共用） */
 function cookieMenuItems(shell: Shell, acc: Account): MenuItemConstructorOptions[] {
   return [
-    { label: '清除 Cookie（退出该账号所有网站登录）…', click: () => void clearAccountData(shell, acc, 'cookies') },
-    { label: '清除当前网站的 Cookie…', click: () => void clearAccountData(shell, acc, 'site') },
-    { label: '清除全部站点数据（Cookie、缓存、本地存储）…', click: () => void clearAccountData(shell, acc, 'all') },
+    { label: '退出这个账号的所有网站…', click: () => void clearAccountData(shell, acc, 'cookies') },
+    { label: '只退出当前这个网站…', click: () => void clearAccountData(shell, acc, 'site') },
+    { label: '彻底清空这个账号的网站数据…', click: () => void clearAccountData(shell, acc, 'all') },
   ];
 }
 
@@ -1927,13 +2097,15 @@ async function removeAccount(shell: Shell, id: string): Promise<boolean> {
   const idx = accounts.findIndex((a) => a.id === id);
   if (idx < 0 || shell.win.isDestroyed()) return false;
   const acc = accounts[idx];
+  // 删账号会连带删掉它保存的密码（dropAccountCreds），确认框必须点名，且数字取弹框前的实际条数
+  const credCount = vault.entries.filter((e) => e.accountId === id).length;
   const choice = await dialog.showMessageBox(shell.win, {
     type: 'warning',
     buttons: ['删除', '取消'],
     defaultId: 1,
     cancelId: 1,
     message: `删除账号「${acc.name}」？`,
-    detail: '将同时关闭其全部标签页，并清除该账号的登录 Cookie 与本地缓存，重新添加后需重新登录。',
+    detail: removeAccountDetail(credCount),
   });
   if (choice.response !== 0) return false;
 
@@ -1974,45 +2146,14 @@ async function removeAccount(shell: Shell, id: string): Promise<boolean> {
 /* ---------- Aperitif 式空闲预热 ---------- */
 
 /**
- * 空闲时段预热（Chrome Aperitif 的移植）：
- *  - 给尚无视图的账号（有首页的）预建隐藏 WebContentsView（about:blank）——
- *    渲染进程初始化是账号切换冷启动的大头，提前拉起后切换只剩导航时间；
- *  - 视图就绪后向账号首页发起 no-cors fetch，预热该会话分区的 DNS+TCP+TLS 连接池；
- *  - DNS 预解析所有账号首页（OS 层缓存，免费）。
- * 上限 PREWARM_MAX，超出的账号不做进程预热，只做 DNS 预解析。
+ * 空闲时只做 DNS 预解析。不再养 about:blank 备用页，也不去拉账号首页。
+ * 备用页会再占一个渲染进程，首页拉取会在打开控制台时跟真正的页面抢资源。
  */
 let prewarmTimer: NodeJS.Timeout | null = null;
 function prewarmViews(): void {
   const shell = primaryShell();
   if (!shell) return;
-  const vis = visibleAccounts(shell);
-  let made = 0;
-  for (const acc of vis) {
-    if (made >= PREWARM_MAX) break;
-    if (!acc.home || !isHttpUrl(acc.home)) continue;
-    ensureAccountTabs(acc);
-    const tab = acc.tabs.find((t) => t.id === acc.activeTabId) ?? acc.tabs[0];
-    if (!tab || shell.views.has(tab.id)) continue;
-    if (!accounts.includes(acc)) continue;
-    createTabView(shell, acc, tab, true);
-    made += 1;
-  }
-  let cross = 0;
-  for (const [bid, accId] of Object.entries(shell.berthActive)) {
-    if (cross >= PREWARM_BERTHS_MAX) break;
-    if (bid === shell.activeBerthId || !accId) continue;
-    const acc = accounts.find((a) => a.id === accId);
-    if (!acc || !acc.home || !isHttpUrl(acc.home)) continue;
-    if (berthOfAccount(acc, berthIds()) !== bid) continue;
-    ensureAccountTabs(acc);
-    const tab = acc.tabs.find((t) => t.id === acc.activeTabId) ?? acc.tabs[0];
-    if (!tab || shell.views.has(tab.id)) continue;
-    createTabView(shell, acc, tab, true);
-    cross += 1;
-  }
-  const active = activeAccount(shell);
-  if (active) makeSpareView(active);
-  for (const acc of vis) {
+  for (const acc of visibleAccounts(shell)) {
     if (!acc.home || !isHttpUrl(acc.home)) continue;
     try {
       void dns.promises.lookup(new URL(acc.home).hostname, { all: true }).catch(() => {
@@ -2087,6 +2228,43 @@ function removeBerth(bid: string): boolean {
   return true;
 }
 
+/**
+ * 把账号移到另一个工作区（只改归属，标签页和登录状态原样保留）。
+ * 发起移动的窗口直接跟过去：切到目标工作区并选中这个账号，用户一眼看到它去了哪。
+ * 其它窗口如果正停在这个账号上、而这个账号已不属于它所在的工作区，就落到本区别的账号上。
+ */
+function moveAccountToBerth(shell: Shell, accountId: string, berthId: string): boolean {
+  const acc = accounts.find((a) => a.id === accountId);
+  if (!acc || !berths.some((b) => b.id === berthId)) return false;
+  if (berthOfAccount(acc, berthIds()) === berthId) return false;
+  const from = berthOfAccount(acc, berthIds());
+  acc.berthId = berthId;
+  for (const s of aliveShells()) {
+    if (s.berthActive[from] === acc.id) delete s.berthActive[from];
+  }
+  scheduleSave();
+  // 其它窗口：正停在被移走的账号上就换一个
+  for (const s of aliveShells()) {
+    if (s === shell || s.activeId !== acc.id || s.activeBerthId === berthId) continue;
+    const vis = visibleAccounts(s);
+    if (vis.length > 0) {
+      switchAccount(s, vis[0].id);
+    } else {
+      s.activeId = null;
+      closeFindbar(s);
+      showOnly(s, '');
+    }
+  }
+  // 发起窗口：跟着账号走
+  if (shell.activeId === acc.id) shell.activeId = null; // 别让 switchBerth 把它记在旧分组名下
+  shell.berthActive[berthId] = acc.id;
+  if (shell.activeBerthId === berthId) switchAccount(shell, acc.id);
+  else switchBerth(shell, berthId);
+  closeBerthOverlay(shell);
+  sendStateAll();
+  return true;
+}
+
 /* ---------- 工作区下拉浮层 ----------
  * 面板必须盖在网页 WebContentsView 之上（DOM 的 z-index 管不了原生视图），
  * 所以做成一个全窗口透明的浮层视图，置于所有子视图最顶；网页区不位移、不缩放。
@@ -2105,6 +2283,7 @@ function sendBerthOverlayInit(shell: Shell): void {
     shell.berthOverlay.webContents.send('overlay:init', {
       kind: 'bookmarks',
       anchor,
+      accountName: activeAccount(shell)?.name ?? '',
       bookmarks: bookmarks.map((b) => ({ ...b })),
     });
     return;
@@ -2113,6 +2292,7 @@ function sendBerthOverlayInit(shell: Shell): void {
     kind: 'berth',
     berths,
     activeBerthId: shell.activeBerthId,
+    counts: countByBerth(accounts, berths.map((b) => b.id)),
     anchor,
     collapsed: shell.sidebarCollapsed,
   });
@@ -2539,10 +2719,10 @@ function registerIpc(): void {
     if (!b || !shell) return;
     const isDefault = b.id === DEFAULT_BERTH_ID;
     Menu.buildFromTemplate([
-      { label: `重命名「${b.name}」`, enabled: !isDefault, click: () => requestBerthRename(shell, b.id) },
+      { label: `重命名「${b.name}」`, click: () => requestBerthRename(shell, b.id) },
       { type: 'separator' },
       {
-        label: `删除工作区「${b.name}」…`,
+        label: `删除分组「${b.name}」…`,
         enabled: !isDefault,
         click: () => {
           void dialog
@@ -2551,8 +2731,8 @@ function registerIpc(): void {
               buttons: ['删除', '取消'],
               defaultId: 1,
               cancelId: 1,
-              message: `删除工作区「${b.name}」？`,
-              detail: '工作区内的账号不会被删除，全部移回「云账号」工作区，登录态保留。',
+              message: `删除分组「${b.name}」？`,
+              detail: `分组里的账号不会被删除，会全部移回「${berths.find((x) => x.id === DEFAULT_BERTH_ID)?.name ?? '默认分组'}」，登录状态保留。`,
             })
             .then((choice) => {
               if (choice.response === 0) removeBerth(b.id);
@@ -2573,14 +2753,41 @@ function registerIpc(): void {
     uiOf(e.sender)?.win.webContents.focus();
   });
 
+  ipcMain.handle('ui:find', (e): void => {
+    const shell = uiOf(e.sender);
+    if (shell) openFindbar(shell);
+  });
+
+  ipcMain.handle('ui:settings-menu', (e, anchor: unknown): void => {
+    const shell = uiOf(e.sender);
+    if (!shell) return;
+    const a = (anchor ?? {}) as Record<string, unknown>;
+    const n = (v: unknown): number => (typeof v === 'number' && Number.isFinite(v) ? v : 0);
+    // 菜单贴在按钮上方展开：给的是按钮左上角；底部按钮向下没有空间时系统会自动翻到上面
+    popupSettingsMenu(shell, { x: n(a.x), y: n(a.y) + n(a.h), w: n(a.w), h: n(a.h) });
+  });
+
   ipcMain.handle('accounts:menu', (e, id: unknown): void => {
     const shell = uiOf(e.sender);
     const acc = accounts.find((a) => a.id === String(id));
     if (!acc || !shell) return;
+    const here = berthOfAccount(acc, berthIds());
+    const targets = berths.filter((b) => b.id !== here);
     Menu.buildFromTemplate([
       { label: '在新窗口打开', click: () => openNewWindow(acc.id) },
       { type: 'separator' },
       { label: '重命名', click: () => requestRename(shell, acc.id) },
+      targets.length > 0
+        ? {
+            label: '移到分组',
+            submenu: targets.map(
+              (b): MenuItemConstructorOptions => ({
+                label: `${b.icon} ${b.name}`.trim(),
+                click: () => void moveAccountToBerth(shell, acc.id, b.id),
+              }),
+            ),
+          }
+        : { label: '移到分组（还没有其它分组，先点左上角新建一个）', enabled: false },
       { type: 'separator' },
       ...cookieMenuItems(shell, acc),
       { type: 'separator' },
@@ -2644,6 +2851,7 @@ function registerIpc(): void {
     if (!ok) return false;
     clearPending(p.accountId);
     sendStateAll();
+    toast(shell, '密码已保存（在「设置」里可以管理）');
     return true;
   });
 
@@ -2659,9 +2867,32 @@ function registerIpc(): void {
     return true;
   });
 
-  ipcMain.handle('crash:resolve', (e, restore: unknown): boolean => {
+  let crashConfirmOpen = false;
+  ipcMain.handle('crash:resolve', async (e, restore: unknown): Promise<boolean> => {
     const shell = uiOf(e.sender);
     if (!shell?.primary) return false;
+    if (restore !== true) {
+      // 「不恢复」会把每个账号上次开着的网页全部关掉，且不可找回：先让用户确认一次。
+      // 确认框开着时再点按钮不要叠第二个。
+      if (crashConfirmOpen) return false;
+      const pages = countOpenPages(accounts);
+      if (pages > 0) {
+        crashConfirmOpen = true;
+        try {
+          const choice = await dialog.showMessageBox(shell.win, {
+            type: 'warning',
+            buttons: ['不恢复，打开空白页', '返回'],
+            defaultId: 1,
+            cancelId: 1,
+            message: '不恢复上次打开的网页？',
+            detail: `上次打开的 ${pages} 个网页会被关闭，之后找不回来。账号和登录状态不受影响。`,
+          });
+          if (choice.response !== 0) return false;
+        } finally {
+          crashConfirmOpen = false;
+        }
+      }
+    }
     resolveCrash(restore === true);
     return true;
   });
@@ -2819,7 +3050,7 @@ function passwordMenu(): MenuItemConstructorOptions {
     );
   }
   items.push(
-    { label: acc ? `「${acc.name}」已保存的密码（点击删除）` : '请先选择账号', enabled: false },
+    { label: acc ? `「${acc.name}」已保存的密码（点一条可以删除）` : '请先选择账号', enabled: false },
     ...(mine.length === 0
       ? [{ label: '（暂无）', enabled: false } as MenuItemConstructorOptions]
       : mine.slice(0, MAX_SHOW).map(
@@ -2858,7 +3089,7 @@ function retryVault(): void {
   });
 }
 
-/** 「账号」菜单：重命名、清除 Cookie（作用于当前账号） */
+/** 「账号」菜单：重命名、退出登录（作用于当前账号） */
 function accountMenu(): MenuItemConstructorOptions {
   const shell = focusedShell();
   const acc = shell ? activeAccount(shell) : null;
@@ -2873,12 +3104,53 @@ function accountMenu(): MenuItemConstructorOptions {
     : [{ label: '请先选择账号', enabled: false }];
   items.push(
     { type: 'separator' },
-    { label: '清除所有账号的 Cookie…', enabled: accounts.length > 0, click: () => void clearAllAccountsCookies() },
+    { label: '退出所有账号的登录…', enabled: accounts.length > 0, click: () => void clearAllAccountsCookies() },
   );
   return { label: '账号', submenu: items };
 }
 
 let menuSig = '';
+/**
+ * 侧栏「⚙ 设置」弹出的菜单。
+ * Windows 上顶部菜单栏是隐藏的，密码管理 / 退出全部登录 / 检查更新 / 查找 / 缩放 / 新窗口原来都没有可见入口；
+ * macOS 虽有菜单栏，但新手也未必会去翻。这里把这些功能收成一个看得见的按钮，两个平台共用。
+ */
+function popupSettingsMenu(shell: Shell, anchor: { x: number; y: number; w: number; h: number }): void {
+  const acc = activeAccount(shell);
+  const pwd = passwordMenu();
+  const items: MenuItemConstructorOptions[] = [
+    { label: acc ? `「${acc.name}」已保存的密码` : '已保存的密码', submenu: pwd.submenu },
+    {
+      label: '退出所有账号的登录…',
+      enabled: accounts.length > 0,
+      click: () => void clearAllAccountsCookies(),
+    },
+    { type: 'separator' },
+    {
+      label: '在页面中查找…',
+      accelerator: 'CmdOrCtrl+F',
+      enabled: !!activeWc(shell),
+      click: () => openFindbar(shell),
+    },
+    {
+      label: '页面缩放',
+      submenu: [
+        { label: '放大', accelerator: 'CmdOrCtrl+=', click: () => zoomActive(shell, 0.1) },
+        { label: '缩小', accelerator: 'CmdOrCtrl+-', click: () => zoomActive(shell, -0.1) },
+        { label: '恢复原大小', accelerator: 'CmdOrCtrl+0', click: () => zoomActive(shell, 0) },
+      ],
+    },
+    { label: '新建窗口', accelerator: 'CmdOrCtrl+N', click: () => openNewWindow() },
+    { type: 'separator' },
+    { label: '检查更新…', click: () => void checkForUpdatesInteractive(preUpdateExit) },
+  ];
+  Menu.buildFromTemplate(items).popup({
+    window: shell.win,
+    x: Math.round(anchor.x),
+    y: Math.round(anchor.y),
+  });
+}
+
 /** 当前账号 / 已存密码 / vault 可用性变化时才重建菜单（sendState 很频繁） */
 function menuSignature(): string {
   const shell = focusedShell();
@@ -3140,9 +3412,11 @@ function createShell(opts: CreateShellOpts): Shell {
       preload: path.join(__dirname, 'preload.js'),
       contextIsolation: true,
       nodeIntegration: false,
+      backgroundThrottling: true,
     },
   });
   const shell: Shell = {
+    key: shellSerial++,
     win,
     primary: opts.primary,
     activeId: null,
@@ -3191,6 +3465,15 @@ function createShell(opts: CreateShellOpts): Shell {
   win.on('enter-full-screen', relayout);
   win.on('leave-full-screen', relayout);
   win.on('focus', () => refreshMenuIfNeeded());
+  // 最小化或藏起来之后再确认一次：事件刚到时，窗口状态有时还没翻过去。
+  const park = (): void => {
+    requestHibernateSweep();
+    setTimeout(() => requestHibernateSweep(), 400).unref?.();
+  };
+  win.on('minimize', park);
+  win.on('hide', park);
+  win.on('restore', () => resumeShell(shell));
+  win.on('show', () => resumeShell(shell));
   win.on('closed', () => {
     destroyShell(shell);
     refreshMenuIfNeeded();
@@ -3337,6 +3620,8 @@ if (!gotLock) {
   app.on('before-quit', () => {
     if (saveTimer) clearTimeout(saveTimer);
     if (prewarmTimer) clearTimeout(prewarmTimer);
+    if (hibernateTimer) clearTimeout(hibernateTimer);
+    if (hibernateSoon) clearImmediate(hibernateSoon);
     if (uiSaveTimer) {
       clearTimeout(uiSaveTimer);
       uiSaveTimer = null;

@@ -41,6 +41,7 @@ const els = {
   home: document.getElementById('navHome'),
   star: document.getElementById('navStar'),
   marks: document.getElementById('navMarks'),
+  find: document.getElementById('navFind'),
   url: document.getElementById('urlInput'),
   badge: document.getElementById('activeBadge'),
   addBtn: document.getElementById('btnAdd'),
@@ -67,13 +68,35 @@ let state = {
   crashRecovery: false,
   bookmarks: [],
   bookmarked: false,
+  berthCounts: {},
 };
 let editing = false; // 添加/重命名进行中时跳过列表重渲染
 
+let lastBerthId = null;
 window.api.onState((s) => {
+  const switchedTo = lastBerthId !== null && s.activeBerthId !== lastBerthId ? s.berths.find((b) => b.id === s.activeBerthId) : null;
+  lastBerthId = s.activeBerthId;
   state = s;
   render();
+  // 换了分组后侧栏里的账号会整个换掉，不说一声用户会以为账号丢了
+  if (switchedTo) {
+    const n = (s.berthCounts && s.berthCounts[switchedTo.id]) || 0;
+    showToast(n > 0 ? `已切换到分组「${switchedTo.name}」（${n} 个账号）` : `已切换到分组「${switchedTo.name}」（还没有账号）`);
+  }
 });
+
+/* ---------- 操作结果提示（标签栏右侧的一句话，几秒后自动消失） ---------- */
+let toastTimer = null;
+function showToast(text) {
+  const el = document.getElementById('toast');
+  if (!el || !text) return;
+  el.textContent = text;
+  el.title = text;
+  el.classList.add('show');
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => el.classList.remove('show'), 5000);
+}
+window.api.onToast(showToast);
 
 function escapeHtml(str) {
   return String(str).replace(/[&<>"']/g, (c) => ({
@@ -99,11 +122,30 @@ function render() {
   if (!editing) renderList();
   const emptyVisible = state.accounts.length === 0;
   els.empty.style.display = emptyVisible ? 'flex' : 'none';
-  if (emptyVisible) {
-    // 空态文案跟随当前工作区
-    const berth = state.berths.find((b) => b.id === state.activeBerthId);
-    const h1 = els.empty.querySelector('h1');
-    if (berth && h1) h1.textContent = `${berth.icon} ${berth.name}`;
+  document.body.classList.toggle('no-accounts', emptyVisible);
+  if (emptyVisible) renderEmpty();
+}
+
+/** 空白页文案：真正的第一次使用 = 讲清楚概念；只是这个分组空了 = 告诉用户账号去哪了 */
+function renderEmpty() {
+  const berth = state.berths.find((b) => b.id === state.activeBerthId);
+  const counts = state.berthCounts || {};
+  const total = Object.values(counts).reduce((a, b) => a + b, 0);
+  const others = total; // 当前分组为空，所以其它分组里的账号数就是 total
+  const h1 = els.empty.querySelector('h1');
+  const p = document.getElementById('emptyText');
+  const legend = document.getElementById('emptyLegend');
+  const btn = document.getElementById('btnAddEmpty');
+  if (total === 0) {
+    h1.textContent = '欢迎使用 WorkPier';
+    p.textContent = '同一个网站，可以同时登录好几个账号。每个账号都是一个独立的空间，互不影响；点左边就能来回切换，不用反复退出登录。';
+    legend.style.display = '';
+    btn.textContent = '＋ 添加第一个账号';
+  } else {
+    h1.textContent = berth ? `${berth.icon} ${berth.name}` : '这个分组还是空的';
+    p.textContent = `这个分组里还没有账号。其它分组里有 ${others} 个账号：点左上角的分组名可以切换过去；在账号上右键选「移到分组」，可以把它放进这里。`;
+    legend.style.display = 'none';
+    btn.textContent = '＋ 在这个分组里添加账号';
   }
 }
 
@@ -115,7 +157,7 @@ let berthSig = '';
 let berthDdOpen = false;
 
 function renderBerths() {
-  const sig = JSON.stringify([state.activeBerthId, state.berths.map((b) => [b.id, b.name]), berthDdOpen]);
+  const sig = JSON.stringify([state.activeBerthId, state.berths.map((b) => [b.id, b.name]), berthDdOpen, state.berthCounts]);
   if (sig === berthSig && els.berthBar.childElementCount > 0) return;
   berthSig = sig;
   els.berthBar.innerHTML = '';
@@ -124,7 +166,7 @@ function renderBerths() {
 
   const dd = document.createElement('button');
   dd.className = 'berth-dd' + (berthDdOpen ? ' open' : '');
-  dd.title = `工作区：${current.name}`;
+  dd.title = `分组：${current.name}（点一下可以切换或新建分组）`;
   dd.innerHTML = `<span class="berth-dd-name">${escapeHtml(current.name)}</span><svg class="berth-dd-caret" width="10" height="10" viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>`;
   dd.addEventListener('click', () => {
     const r = dd.getBoundingClientRect();
@@ -278,10 +320,10 @@ function renderBanner() {
       <span class="bn-icon">⚠️</span>
       <span class="bn-text">
         <span class="bn-title">WorkPier 上次未正常退出</span>
-        <span class="bn-sub">是否恢复上次打开的账号与标签页？（登录态不受影响）</span>
+        <span class="bn-sub">上次没有正常关闭。要把上次打开的网页恢复回来吗？（账号和登录状态不受影响）</span>
       </span>
-      <button class="btn primary" id="bnRestore">恢复上次会话</button>
-      <button class="btn ghost" id="bnFresh">重新开始</button>`;
+      <button class="btn primary" id="bnRestore">恢复上次打开的网页</button>
+      <button class="btn ghost" id="bnFresh">不恢复，打开空白页</button>`;
     els.banner.querySelector('#bnRestore').addEventListener('click', () => window.api.resolveCrash(true));
     els.banner.querySelector('#bnFresh').addEventListener('click', () => window.api.resolveCrash(false));
     return;
@@ -310,6 +352,8 @@ function renderToolbar() {
   els.star.disabled = !state.url;
   els.star.classList.toggle('on', !!state.bookmarked);
   els.star.title = modHint(state.bookmarked ? '取消收藏 (⌘D)' : '收藏此页 (⌘D)');
+  const homeAcc = activeAccount();
+  els.home.title = homeAcc && homeAcc.home ? `回到这个账号的首页：${homeAcc.home.replace(/^https?:\/\//, '').replace(/\/$/, '')}` : '回到起始页';
   if (document.activeElement !== els.url) {
     els.url.value = state.url;
   }
@@ -361,19 +405,19 @@ function renderList() {
   state.accounts.forEach((acc, i) => {
     const item = document.createElement('div');
     item.className = 'acc-item' + (acc.id === state.activeId ? ' active' : '');
-    const hint = i < 9 ? `<span class="acc-hint">${modHint(`⌘${i + 1}`)}</span>` : '';
+    // 快捷键只放进悬停提示：⌘ 这类符号常驻在侧栏里，小白看不懂还显得杂乱
+    const key = i < 9 ? modHint(`（快捷键 ⌘${i + 1}）`) : '';
+    item.title = `${acc.name}${key}`;
     item.innerHTML = `
-      <span class="acc-avatar" title="${escapeHtml(acc.name)}" style="background:${acc.color}">${escapeHtml(acc.name.slice(0, 1).toUpperCase())}</span>
+      <span class="acc-avatar" style="background:${acc.color}">${escapeHtml(acc.name.slice(0, 1).toUpperCase())}</span>
       <span class="acc-label">${escapeHtml(acc.name)}</span>
       <span class="acc-info">
-        <span class="acc-name" title="双击重命名">${escapeHtml(acc.name)}</span>
+        <span class="acc-name" title="双击可以改名">${escapeHtml(acc.name)}</span>
         ${acc.note ? `<span class="acc-note">${escapeHtml(acc.note)}</span>` : ''}
       </span>
-      ${hint}
-      <span class="acc-more" title="更多：重命名 / 清除 Cookie">•••</span>
-      <span class="acc-del" title="删除账号">✕</span>`;
+      <span class="acc-more" title="更多：改名、移到分组、退出登录、删除账号">•••</span>`;
     item.addEventListener('click', (e) => {
-      if (e.target.classList.contains('acc-del') || e.target.classList.contains('acc-more')) return;
+      if (e.target.classList.contains('acc-more')) return;
       if (editing) return; // 正在改名时点击不要切换账号（切换会把焦点抢给网页）
       selectAccount(acc.id);
     });
@@ -385,10 +429,6 @@ function renderList() {
       if (e.target.closest && e.target.closest('input, textarea')) return;
       e.preventDefault();
       window.api.accountMenu(acc.id);
-    });
-    item.querySelector('.acc-del').addEventListener('click', async (e) => {
-      e.stopPropagation();
-      await window.api.remove(acc.id);
     });
     item.querySelector('.acc-name').addEventListener('dblclick', () => startRename(item, acc));
     // 拖拽排序：HTML5 DnD，落点按上/下半判定插前/插后
@@ -487,6 +527,10 @@ async function addAccount() {
 /* ---------- 事件绑定 ---------- */
 
 els.addBtn.addEventListener('click', addAccount);
+document.getElementById('btnSettings').addEventListener('click', (e) => {
+  const r = e.currentTarget.getBoundingClientRect();
+  window.api.settingsMenu({ x: r.left, y: r.top, w: r.width, h: r.height });
+});
 document.getElementById('btnAddEmpty').addEventListener('click', addAccount);
 els.tabNew.addEventListener('click', () => window.api.newTab());
 els.back.addEventListener('click', () => window.api.nav('back'));
@@ -494,6 +538,7 @@ els.fwd.addEventListener('click', () => window.api.nav('forward'));
 els.reload.addEventListener('click', () => window.api.nav('reload'));
 els.home.addEventListener('click', () => window.api.nav('home'));
 els.star.addEventListener('click', () => window.api.toggleBookmark());
+els.find.addEventListener('click', () => window.api.openFind());
 els.marks.addEventListener('click', () => {
   const r = els.marks.getBoundingClientRect();
   window.api.bookmarkPanelToggle({ x: r.left, y: r.top, w: r.width, h: r.height });

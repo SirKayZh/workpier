@@ -1,4 +1,4 @@
-/* 工作区下拉浮层：全窗口透明，点击空白处/Esc 关闭；面板锚定在侧栏触发器下方 */
+/* 分组（工作区）下拉浮层：全窗口透明，点击空白处/Esc 关闭；面板锚定在侧栏触发器下方 */
 const panel = document.getElementById('panel');
 const backdrop = document.getElementById('backdrop');
 let data = null;
@@ -35,13 +35,13 @@ function renderBookmarks() {
   panel.classList.add('marks');
   const t = document.createElement('div');
   t.className = 'title';
-  t.textContent = '收藏';
+  t.textContent = '我的收藏';
   panel.appendChild(t);
   const list = data.bookmarks || [];
   if (list.length === 0) {
     const empty = document.createElement('div');
     empty.className = 'empty';
-    empty.textContent = '还没有收藏。打开网页后点星星即可收藏。';
+    empty.textContent = '还没有收藏。打开网页后，点地址栏右边的星星就能收藏。';
     panel.appendChild(empty);
     placeBookmarks();
     return;
@@ -54,7 +54,7 @@ function renderBookmarks() {
     const del = document.createElement('button');
     del.type = 'button';
     del.className = 'bm-del';
-    del.title = '取消收藏';
+    del.title = '从收藏里删除';
     del.textContent = '✕';
     del.addEventListener('click', (e) => {
       e.stopPropagation();
@@ -63,6 +63,13 @@ function renderBookmarks() {
     item.appendChild(del);
     panel.appendChild(item);
   });
+  // 收藏是所有账号共用的：点开的网页登录的是「当前账号」，不是收藏它的那个账号
+  if (data.accountName) {
+    const note = document.createElement('div');
+    note.className = 'note';
+    note.textContent = `点开后，会在当前账号「${data.accountName}」里打开`;
+    panel.appendChild(note);
+  }
   placeBookmarks();
 }
 
@@ -77,13 +84,18 @@ function render() {
   panel.innerHTML = '';
   const t = document.createElement('div');
   t.className = 'title';
-  t.textContent = '切换工作区';
+  t.textContent = '切换分组';
   panel.appendChild(t);
   data.berths.forEach((b) => {
     const item = document.createElement('button');
     item.className = 'item' + (b.id === data.activeBerthId ? ' active' : '');
     item.dataset.id = b.id;
-    item.innerHTML = `<span class="name">${esc(b.name)}</span><span class="check">✓</span>`;
+    const cnt = data.counts && data.counts[b.id] != null ? data.counts[b.id] : 0;
+    item.innerHTML = `<span class="name">${esc(b.name)}</span><span class="count">${cnt} 个账号</span><span role="button" class="more" title="改名或删除这个分组">•••</span><span class="check">✓</span>`;
+    item.querySelector('.more').addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (!editing) window.overlayApi.menu(b.id);
+    });
     item.addEventListener('click', () => {
       if (editing) return;
       if (b.id === data.activeBerthId) window.overlayApi.close();
@@ -100,7 +112,7 @@ function render() {
   panel.appendChild(sep);
   const add = document.createElement('button');
   add.className = 'item new';
-  add.innerHTML = '<span class="plus">＋</span><span class="name">新建工作区</span>';
+  add.innerHTML = '<span class="plus">＋</span><span class="name">新建分组</span>';
   add.addEventListener('click', () => startInput(add, '', (v) => window.overlayApi.addBerth(v)));
   panel.appendChild(add);
   place();
@@ -114,7 +126,7 @@ function startInput(host, initial, onSave, placeholder) {
   input.className = 'edit';
   input.maxLength = 12;
   input.value = initial;
-  input.placeholder = placeholder || '工作区名称，Enter 确认';
+  input.placeholder = placeholder || '分组名称，回车确认';
   input.setAttribute('spellcheck', 'false');
   const target = host.classList.contains('item') && !host.classList.contains('new') ? host.querySelector('.name') : host;
   if (host.classList.contains('new')) host.replaceWith(input);

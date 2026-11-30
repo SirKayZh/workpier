@@ -45,6 +45,15 @@ contextBridge.exposeInMainWorld('api', {
   toggleSidebar: (collapsed?: boolean): Promise<boolean> => ipcRenderer.invoke('ui:sidebar', collapsed),
   focusUi: (): Promise<void> => ipcRenderer.invoke('ui:focus'),
   accountMenu: (id: string): Promise<void> => ipcRenderer.invoke('accounts:menu', id),
+  /** 工具栏「🔍 查找」：打开页内查找栏（原来只有 ⌘F 和菜单） */
+  openFind: (): Promise<void> => ipcRenderer.invoke('ui:find'),
+  /** 主进程要给用户看的一句短提示（操作结果反馈） */
+  onToast: (cb: (text: string) => void): void => {
+    ipcRenderer.on('ui:toast', (_event, text: unknown) => cb(String(text)));
+  },
+  /** 侧栏「⚙ 设置」：anchor 是按钮在窗口里的矩形，菜单贴着它弹出 */
+  settingsMenu: (anchor: { x: number; y: number; w: number; h: number }): Promise<void> =>
+    ipcRenderer.invoke('ui:settings-menu', anchor),
   onRenameStart: (cb: (id: string) => void): void => {
     ipcRenderer.on('rename:start', (_event, id: unknown) => cb(String(id)));
   },

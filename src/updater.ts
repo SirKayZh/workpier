@@ -288,7 +288,7 @@ async function downloadAndInstall(
     const digest = await sha256File(zipPath);
     if (digest !== manifest.sha256) {
       rmRf(staging);
-      msgBox({ type: 'error', message: '更新包校验失败', detail: 'SHA-256 不匹配，已中止安装。请检查更新源文件是否完整。' });
+      msgBox({ type: 'error', message: '更新包没有下载完整', detail: '为了安全，已经停止安装。你现在用的版本不受影响，请稍后再试一次。' });
       return;
     }
     const extractDir = path.join(staging, 'extracted');
@@ -339,11 +339,11 @@ async function downloadAndInstall(
     fs.renameSync(backup, bundle);
     fs.rmSync(pendingUpdateFile(), { force: true });
     rmRf(staging);
-    msgBox({ type: 'warning', message: `更新到 ${manifest.version} 失败，已回滚到 ${app.getVersion()}`, detail: '新版本未能正常启动。可直接继续使用当前版本，稍后再试。' });
+    msgBox({ type: 'warning', message: `更新到 ${manifest.version} 没有成功，已退回到 ${app.getVersion()}`, detail: '新版本没能正常打开，已经自动换回原来的版本，可以继续使用。稍后再试一次即可。' });
   } catch (err) {
     console.error('[workpier] update failed:', err);
     rmRf(staging);
-    msgBox({ type: 'error', message: '更新失败', detail: `${String((err as Error).message ?? err)}\n当前版本未受影响。` });
+    msgBox({ type: 'error', message: '更新失败', detail: '更新没有成功，你现在用的版本不受影响。请检查网络后再试一次。' });
   }
 }
 
@@ -365,8 +365,8 @@ async function downloadAndInstallWin(
   if (!manifest.win_zip || !manifest.win_sha256) {
     msgBox({
       type: 'error',
-      message: '更新源缺少 Windows 更新包',
-      detail: '该版本的 update.json 未提供 win_zip / win_sha256 字段，Windows 版暂不能自动更新，请手动下载新版本。',
+      message: '这个新版本还没有 Windows 版',
+      detail: '暂时不能自动更新。请到下载页手动下载新版本。',
     });
     return;
   }
@@ -382,7 +382,7 @@ async function downloadAndInstallWin(
     const digest = await sha256File(zipPath);
     if (digest !== manifest.win_sha256) {
       rmRf(staging);
-      msgBox({ type: 'error', message: '更新包校验失败', detail: 'SHA-256 不匹配，已中止安装。请检查更新源文件是否完整。' });
+      msgBox({ type: 'error', message: '更新包没有下载完整', detail: '为了安全，已经停止安装。你现在用的版本不受影响，请稍后再试一次。' });
       return;
     }
     // 解包：Windows 10+ 自带 bsdtar（tar.exe），原生支持 zip（供应链原则：只用系统组件）
@@ -420,19 +420,19 @@ async function downloadAndInstallWin(
   } catch (err) {
     console.error('[workpier] update failed:', err);
     rmRf(staging);
-    msgBox({ type: 'error', message: '更新失败', detail: `${String((err as Error).message ?? err)}\n当前版本未受影响。` });
+    msgBox({ type: 'error', message: '更新失败', detail: '更新没有成功，你现在用的版本不受影响。请检查网络后再试一次。' });
   }
 }
 
 /** 自更新前提：已打包 + .app bundle（macOS）或 portable 目录（Windows）运行形态。返回安装根目录，不满足弹窗说明并返回 null */
 function requireUpdatableBundle(interactive: boolean): string | null {
   if (!app.isPackaged) {
-    if (interactive) msgBox({ type: 'info', message: '开发模式不支持自更新', detail: '请用 scripts/package.sh（macOS）或 scripts/package-win.sh（Windows）打包后再检查更新。' });
+    if (interactive) msgBox({ type: 'info', message: '当前是开发版本，不能自动更新', detail: '请安装正式版本后再检查更新。' });
     return null;
   }
   const bundle = appBundlePath();
   if (!bundle) {
-    if (interactive) msgBox({ type: 'info', message: '当前安装形态不支持自更新', detail: '仅支持 macOS .app bundle 与 Windows portable 目录安装方式。' });
+    if (interactive) msgBox({ type: 'info', message: '当前的安装方式不能自动更新', detail: '请到下载页下载最新版本，重新安装即可。' });
     return null;
   }
   return bundle;
@@ -459,7 +459,7 @@ export async function checkForUpdatesOnLaunch(preExit: () => void): Promise<void
     defaultId: 0,
     cancelId: 1,
     message: `发现新版本 ${manifest.version}（当前 ${current}）`,
-    detail: manifest.notes || '下载并安装后自动重启；新版本启动失败会自动回滚到当前版本。',
+    detail: manifest.notes || '下载并安装后会自动重启；如果新版本打不开，会自动换回现在的版本。',
   });
   if (choice.response === 2) {
     writeSetting('skippedVersion', manifest.version); // 更高版本发布前不再提醒
@@ -482,11 +482,21 @@ export async function checkForUpdatesInteractive(preExit: () => void): Promise<v
   let feed = readUpdateFeed() ?? DEFAULT_UPDATE_FEED;
   let loaded = await loadManifest(feed);
   if (!loaded.ok && feed === DEFAULT_UPDATE_FEED) {
-    // GitHub 不可达（常见于无外网/代理环境）：回落本地清单选择器，并记住选择
+    // 默认更新服务器连不上（常见于没有外网 / 代理环境）：先用一句人话告诉用户，
+    // 只有明确想用本地更新文件的人才进入文件选择（原来这里直接弹「选择 update.json」，普通用户完全看不懂）
+    const choice = await dialog.showMessageBox({
+      type: 'info',
+      buttons: ['好', '高级：选择本地更新文件…'],
+      defaultId: 0,
+      cancelId: 0,
+      message: '暂时连不上更新服务器',
+      detail: loaded.reason === 'format' ? '更新服务器返回的内容不对，请稍后再试。' : '请检查网络（或代理）后再试。',
+    });
+    if (choice.response !== 1) return;
     const picked = await dialog.showOpenDialog({
-      title: `无法访问 GitHub 更新源（${loaded.reason === 'format' ? '清单格式不正确' : '网络不可达'}），选择本地更新清单（update.json）`,
+      title: '选择本地更新文件（update.json）',
       properties: ['openFile'],
-      filters: [{ name: '更新清单', extensions: ['json'] }],
+      filters: [{ name: '更新信息', extensions: ['json'] }],
     });
     if (picked.canceled || picked.filePaths.length === 0) return;
     feed = picked.filePaths[0];
@@ -495,9 +505,9 @@ export async function checkForUpdatesInteractive(preExit: () => void): Promise<v
   }
   if (!loaded.ok) {
     if (loaded.reason === 'format') {
-      msgBox({ type: 'error', message: '更新清单格式不正确', detail: '需要 { version, zip, sha256 } 字段（见 scripts/package.sh 产出的 update.json）。' });
+      msgBox({ type: 'error', message: '更新信息读取失败', detail: '更新服务器返回的内容不对，请稍后再试。' });
     } else {
-      msgBox({ type: 'error', message: '读取更新清单失败', detail: loaded.error ?? '' });
+      msgBox({ type: 'error', message: '暂时连不上更新服务器', detail: '请检查网络后再试。' });
     }
     return;
   }
@@ -506,7 +516,7 @@ export async function checkForUpdatesInteractive(preExit: () => void): Promise<v
   // 2. 版本判断
   const current = app.getVersion();
   if (!isNewerVersion(manifest.version, current)) {
-    msgBox({ type: 'info', message: '已是最新版本', detail: `当前版本 ${current}，更新源版本 ${manifest.version}。` });
+    msgBox({ type: 'info', message: '已是最新版本', detail: `你现在用的是 ${current}，不需要更新。` });
     return;
   }
 
@@ -517,7 +527,7 @@ export async function checkForUpdatesInteractive(preExit: () => void): Promise<v
     defaultId: 0,
     cancelId: 1,
     message: `发现新版本 ${manifest.version}（当前 ${current}）`,
-    detail: manifest.notes || '下载并安装后自动重启；新版本启动失败会自动回滚到当前版本。',
+    detail: manifest.notes || '下载并安装后会自动重启；如果新版本打不开，会自动换回现在的版本。',
   });
   if (confirm.response !== 0) return;
 

@@ -253,7 +253,7 @@ describe('checkForUpdatesInteractive（手动检查）', () => {
     h.responses = [0]; // 确认更新
     const { checkForUpdatesInteractive } = await import('../src/updater');
     await checkForUpdatesInteractive(() => {});
-    expect(h.msgBoxCalls.some((c) => c.message === '更新包校验失败')).toBe(true);
+    expect(h.msgBoxCalls.some((c) => c.message === '更新包没有下载完整')).toBe(true);
     // 校验失败即中止：未进入解包/切换，bundle 原样
     expect(fs.existsSync(path.join(fakeBundle, 'Contents', 'MacOS', 'WorkPier'))).toBe(true);
     expect(h.relaunchCalls).toBe(0);

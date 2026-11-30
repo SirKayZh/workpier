@@ -21,12 +21,12 @@
       flex: 1; min-width: 0; height: 100%; border: none; outline: none; background: transparent;
       font: inherit; color: #1C2438; user-select: text;
     }
-    #q::placeholder { color: #A8B2C5; }
-    #count { flex: none; min-width: 40px; text-align: center; font-size: 12px; color: #8A94A8; }
+    #q::placeholder { color: #667085; }
+    #count { flex: none; min-width: 40px; text-align: center; font-size: 13px; color: #5F6B80; }
     #count.none { color: #D54941; }
     .btn {
       flex: none; width: 30px; height: 30px; border: none; background: transparent; border-radius: 7px;
-      cursor: pointer; font: inherit; font-size: 14px; color: #5A6B88; line-height: 1;
+      cursor: pointer; font: inherit; font-size: 16px; color: #4A5A75; line-height: 1;
       display: flex; align-items: center; justify-content: center;
     }
     .btn:hover { background: #F1F5FB; color: var(--blue); }
@@ -36,9 +36,9 @@
   <div id="bar">
     <input id="q" type="text" placeholder="在页面中查找" spellcheck="false">
     <span id="count"></span>
-    <button id="prev" class="btn" title="上一个 (Shift+Enter)">‹</button>
-    <button id="next" class="btn" title="下一个 (Enter)">›</button>
-    <button id="close" class="btn" title="关闭 (Esc)">×</button>
+    <button id="prev" class="btn" title="上一处（Shift+回车）">‹</button>
+    <button id="next" class="btn" title="下一处（回车）">›</button>
+    <button id="close" class="btn" title="关闭（Esc 键）">×</button>
   </div>
   <script src="findbar.js"></script>
 </body>

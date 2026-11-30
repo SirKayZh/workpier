@@ -607,6 +607,34 @@ export function permissionCheckGranted(permission: string, pasteGesture: boolean
   return sessionPermissionAllowed(permission);
 }
 
+/** 一个窗口里已经打开的网页。纯数据，方便单测决定卸谁。 */
+export interface PageSlot {
+  key: string;
+  /** 窗口开着，并且这一页正显示在里面 */
+  visible: boolean;
+  /** 窗口最小化或整个藏起来了：里面的页面全部卸掉 */
+  parked: boolean;
+  /** 只有 about:blank 的预热页，还没打开网站 */
+  prewarm: boolean;
+  /** 属于这个窗口当前账号 */
+  sameAccount: boolean;
+  /** 上次显示出来的时间。没显示过就是创建时间 */
+  lastShownAt: number;
+}
+
+/**
+ * 同时活着的网页上限：每个开着的窗口只留正在看的那一页。
+ * 窗口最小化不算开着。不再多留一页缓存，避免两份控制台叠在一起。
+ */
+export function heavyPageBudget(openWindowCount: number): number {
+  return Math.max(0, openWindowCount);
+}
+
+/** 没在看的页面立刻卸掉。正在显示的留下。网址还在，切回来会重新打开。 */
+export function pagesToHibernate(pages: PageSlot[]): string[] {
+  return pages.filter((p) => !p.visible).map((p) => p.key);
+}
+
 export function findbarAnchor(view: Rect, width: number, height: number, margin: number): Rect {
   const w = Math.max(0, Math.min(width, view.width - margin));
   return {
@@ -615,4 +643,54 @@ export function findbarAnchor(view: Rect, width: number, height: number, margin:
     width: w,
     height,
   };
+}
+
+/**
+ * 删除账号确认框的说明：把会丢的东西一条条写明白。
+ * credCount = 这个账号保存的密码条数；有密码时必须点名，否则用户以为只是删个名字。
+ */
+export function removeAccountDetail(credCount: number): string {
+  const n = Math.max(0, Math.floor(credCount));
+  const pwd = n > 0 ? `，并删除它保存的 ${n} 个密码` : '';
+  return `会关闭它的所有网页，退出它登录过的所有网站${pwd}。删除后无法恢复，重新添加后需要重新登录。`;
+}
+
+/** 这些账号一共开着多少个网页标签（空白起始页不算）。崩溃横幅「不恢复」前告诉用户会关掉几个。 */
+export function countOpenPages(accounts: ReadonlyArray<{ tabs: ReadonlyArray<{ url: string }> }>): number {
+  let n = 0;
+  for (const a of accounts) {
+    for (const t of a.tabs ?? []) if (t.url) n += 1;
+  }
+  return n;
+}
+
+/**
+ * 腾讯云账号的自动名称：纯数字 UIN 谁也认不出来，改成「腾讯云 · …末四位」，完整数字放到备注里。
+ * 子账号（操作者 uin ≠ 主账号 ownerUin）备注写清它属于哪个主账号。
+ */
+export function tencentAccountLabel(uin: string, owner: string): { name: string; note: string } {
+  const tail = uin.slice(-4);
+  const name = `腾讯云 · …${tail}`;
+  const note = uin === owner ? `主账号 ID ${uin}` : `子用户 ${uin} · 属于主账号 ${owner}`;
+  return { name, note };
+}
+
+/** 每个工作区里有多少个账号（下拉面板显示数量、空分组提示用）。已被删除的工作区的账号归默认区。 */
+export function countByBerth(accounts: ReadonlyArray<Account>, berthIds: ReadonlyArray<string>): Record<string, number> {
+  const ids = new Set(berthIds);
+  const out: Record<string, number> = {};
+  for (const id of berthIds) out[id] = 0;
+  for (const a of accounts) {
+    const id = berthOfAccount(a, ids);
+    out[id] = (out[id] ?? 0) + 1;
+  }
+  return out;
+}
+
+/** 清除登录信息后给用户看的一句话（toast，要短，一行放得下） */
+export function clearedToast(scope: 'site' | 'cookies' | 'all', count: number): string {
+  // 域名可能很长（console.cloud.tencent.com），确认框里已经点过名了，这里只说结果
+  if (scope === 'site') return '已退出当前网站';
+  if (scope === 'cookies') return count > 0 ? `已退出所有网站（${count} 项登录信息）` : '这个账号本来就没有登录';
+  return '已彻底清空这个账号的网站数据';
 }
