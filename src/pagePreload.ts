@@ -14,7 +14,7 @@ const TEXT_SEL =
   'input:not([type]), input[type="text"], input[type="email"], input[type="tel"], input[type="number"], input[type="search"]';
 const SUBMIT_TEXT = /登录|登入|log\s?in|sign\s?in|submit|确定|下一步|继续|next/i;
 
-function isVisible(el: HTMLElement): boolean {
+function isVisible(el: Element): boolean {
   const r = el.getBoundingClientRect();
   if (r.width < 4 || r.height < 4) return false;
   const s = getComputedStyle(el);
@@ -197,9 +197,46 @@ function schedule(): void {
 }
 
 function start(): void {
-  schedule();
-  // 登录页多为 SPA / 动态 iframe，监听 DOM 变化
-  new MutationObserver(schedule).observe(document.documentElement, { childList: true, subtree: true });
+  // 控制台里有几十个 iframe。每个都挂定时器和观察器，打开的那几秒 CPU 会被占满。
+  // 顶层页面多看两次；子框架只再看一次。真有可见密码框才开始观察，密码框消失就卸。
+  let armed = false;
+  const arm = (): void => {
+    let gone: ReturnType<typeof setTimeout> | null = null;
+    const obs = new MutationObserver(() => {
+      if (document.querySelector('input[type="password"]')) {
+        if (gone) {
+          clearTimeout(gone);
+          gone = null;
+        }
+        schedule();
+        return;
+      }
+      if (gone) return;
+      gone = setTimeout(() => {
+        gone = null;
+        if (!document.querySelector('input[type="password"]')) obs.disconnect();
+        else schedule();
+      }, 2000);
+    });
+    obs.observe(document.documentElement, { childList: true, subtree: true });
+    schedule();
+  };
+
+  const tick = (): boolean => {
+    if (armed) return true;
+    const pwds = document.querySelectorAll('input[type="password"]');
+    for (const p of pwds) {
+      if (isVisible(p)) {
+        armed = true;
+        arm();
+        return true;
+      }
+    }
+    return false;
+  };
+  if (tick()) return;
+  const waits = window === window.top ? [800, 2500] : [800];
+  for (const ms of waits) setTimeout(tick, ms);
 }
 
 if (document.readyState === 'loading') document.addEventListener('DOMContentLoaded', start);
