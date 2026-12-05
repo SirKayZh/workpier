@@ -630,9 +630,19 @@ export function heavyPageBudget(openWindowCount: number): number {
   return Math.max(0, openWindowCount);
 }
 
-/** 没在看的页面立刻卸掉。正在显示的留下。网址还在，切回来会重新打开。 */
+/**
+ * 别的账号里没在看的页面立刻卸掉，切回来按网址重新打开。
+ * 当前账号的标签留着：同一个账号里切 tab 不用重新加载。
+ * 窗口最小化时里面的页面全部卸掉。还没打开网站的预热页也卸掉。
+ */
 export function pagesToHibernate(pages: PageSlot[]): string[] {
-  return pages.filter((p) => !p.visible).map((p) => p.key);
+  return pages
+    .filter((p) => {
+      if (p.visible) return false;
+      if (p.sameAccount && !p.parked && !p.prewarm) return false;
+      return true;
+    })
+    .map((p) => p.key);
 }
 
 export function findbarAnchor(view: Rect, width: number, height: number, margin: number): Rect {

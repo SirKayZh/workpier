@@ -1748,7 +1748,7 @@ function switchTab(shell: Shell, tabId: string): boolean {
   const { acc, tab } = found;
   bag(shell, acc).activeTabId = tabId;
   shell.activeId = acc.id;
-  // 先关掉没在看的控制台，再打开新的。两份一起加载时，机器会在打开的那一下顿住。
+  // 别的账号里没在看的页面先卸掉。当前账号的标签留着，切 tab 不用重新加载。
   sweepHibernatedViews();
   const view = ensureTabView(shell, acc, tab);
   if (prewarmedTabs.delete(tab.id)) {

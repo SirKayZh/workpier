@@ -612,14 +612,14 @@ describe('页面卸进程', () => {
     expect(pagesToHibernate(pages)).toEqual([]);
   });
 
-  it('刚离开的账号、同账号的其他标签、预热页都立刻卸', () => {
+  it('别的账号和预热页立刻卸，同账号的其他标签留着', () => {
     const pages = [
       slot({ key: 'seeing', visible: true, sameAccount: true }),
       slot({ key: 'left-just-now', lastShownAt: 9_000 }),
       slot({ key: 'same-tab', sameAccount: true, lastShownAt: 2_000 }),
       slot({ key: 'spare', prewarm: true, sameAccount: true }),
     ];
-    expect(pagesToHibernate(pages).sort()).toEqual(['left-just-now', 'same-tab', 'spare']);
+    expect(pagesToHibernate(pages).sort()).toEqual(['left-just-now', 'spare']);
   });
 
   it('最小化的窗口里，页面全部卸掉', () => {
